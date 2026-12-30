@@ -27,20 +27,10 @@ jobs:
           path: project
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: prai
-          persist-credentials: false
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.4'
-      - name: Install PRai
-        working-directory: prai
-        run: |
-          gem build prai.gemspec --output prai.gem
-          gem install --no-document ./prai.gem
+      - run: gem install prai --no-document
       - name: Review pull request
         working-directory: project
         run: prai ci --post
