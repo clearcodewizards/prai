@@ -1,0 +1,17 @@
+spec:
+  component: [sha]
+---
+prai_review:
+  image: ruby:3.4
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_MERGE_REQUEST_PROJECT_ID'
+  script:
+    - |
+      source_dir=$(mktemp -d)
+      git init -q "$source_dir"
+      git -C "$source_dir" fetch --depth 1 "https://gitlab.com/clear-code-wizards/prai.git" "$[[ component.sha ]]"
+      git -C "$source_dir" checkout -q --detach FETCH_HEAD
+      (cd "$source_dir" && gem build prai.gemspec --output prai.gem && gem install --no-document ./prai.gem)
+    - prai ci --post

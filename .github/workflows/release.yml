@@ -1,0 +1,31 @@
+name: Publish PRai
+
+"on":
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1
+        with:
+          ruby-version: '3.4'
+          bundler-cache: true
+      - name: Verify the tag, test and build
+        run: |
+          ruby -r./lib/prai/version -e 'abort "Tag must match v#{Prai::VERSION}" unless ENV.fetch("GITHUB_REF_NAME") == "v#{Prai::VERSION}"'
+          bundle exec rake test
+          gem build prai.gemspec --strict
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+        with:
+          owner: ${{ github.ref_name == 'v0.1.0' && '181495' || '' }}
+      - run: gem push "prai-${GITHUB_REF_NAME#v}.gem"
