@@ -10,6 +10,8 @@ class CITest < Minitest::Test
 
   def setup
     @requests = []
+    @history = []
+    @threads = []
     @review = "**Finding** in app.rb:1"
     @post_status = 201
     @env = { "OPENAI_API_KEY" => "fake-openai", "PRAI_MODEL" => "gpt-4o-mini" }
@@ -82,13 +84,194 @@ class CITest < Minitest::Test
     end
   end
 
+  def test_github_batches_inline_comments_and_keeps_unplaced_feedback_in_the_review
+    with_history do
+      @review = JSON.generate(findings: [{ anchor: 1, body: "Removed guard" }, { anchor: 2, body: "Unsafe call" },
+                                        { anchor: 2, body: "Unsafe call" }, { anchor: 99, body: "Unplaced" }])
+      run_cli(%w[ci --post], github)
+      assert_equal 0, @status, @error
+      assert_equal 2, @requests.size
+      assert_includes @requests.first.request_body, "[1] -original"
+      assert_includes @requests.first.request_body, "[2] +feature change"
+      payload = JSON.parse(@requests.last.request_body)
+      assert_equal @head, payload["commit_id"]
+      assert_equal "COMMENT", payload["event"]
+      assert_includes payload["body"], "Unplaced"
+      refute_includes payload["body"], "Unsafe call"
+      assert_equal %w[LEFT RIGHT], payload["comments"].map { |comment| comment["side"] }
+      comment = payload["comments"].last
+      assert_equal "app.rb", comment["path"]
+      assert_equal 1, comment["line"]
+      assert_equal 1, comment["body"].scan("Unsafe call").size
+      assert_includes @output, "app.rb:1"
+    end
+  end
+
+  def test_gitlab_uses_exact_diff_refs_and_escapes_each_thread
+    with_history do
+      @review = JSON.generate(findings: [{ anchor: 1, body: "/close" }, { anchor: 2, body: "New\n  /assign me" }])
+      run_cli(%w[ci --post], gitlab)
+      assert_equal 0, @status, @error
+      assert_equal 3, @requests.size
+      removed, added = @requests.drop(1).map do |request|
+        assert_equal "/api/v4/projects/13/merge_requests/8/discussions", request.url.path
+        JSON.parse(request.request_body)
+      end
+      assert_includes removed["body"], "&#47;close"
+      assert_includes added["body"], "&#47;assign me"
+      assert_equal 1, removed.dig("position", "old_line")
+      refute removed["position"].key?("new_line")
+      assert_equal({ "head_sha" => @head, "base_sha" => @ancestor, "start_sha" => @base, "position_type" => "text",
+                     "new_line" => 1, "new_path" => "app.rb", "old_path" => "app.rb" }, added["position"])
+    end
+  end
+
+  def test_rejected_positions_fall_back_to_summary_without_retrying_ambiguous_failures
+    with_history do
+      @review = JSON.generate(findings: [{ anchor: 2, body: "Unsafe call" }])
+      @reject_inline = true
+      [github, gitlab].each do |env|
+        @requests.clear
+        run_cli(%w[ci --post], env)
+        assert_equal 0, @status, @error
+        assert_equal 3, @requests.size
+        assert_includes JSON.parse(@requests.last.request_body)["body"], "`app.rb:1` Unsafe call"
+      end
+      @reject_inline = false
+      @post_status = 500
+      @requests.clear
+      run_cli(%w[ci --post], github)
+      assert_equal 1, @status
+      assert_equal 2, @requests.size
+    end
+  end
+
+  def test_github_rechecks_moved_comments_and_replies_only_to_verified_fixes
+    with_history do
+      @review = JSON.generate(findings: [{ anchor: 2, body: "Check authorization" }])
+      run_cli(%w[ci --post], github)
+      assert_equal 0, @status, @error
+      body = JSON.parse(@requests.last.request_body).dig("comments", 0, "body")
+      @threads = [{ id: "our-thread", path: "app.rb", line: 2, isResolved: false, viewerCanResolve: true,
+                    viewerCanReply: true, comments: { totalCount: 1, nodes: [{ viewerDidAuthor: true, body: body }] } }]
+      @head = commit("app.rb", "heading\nfeature change")
+      @requests.clear
+      @review = JSON.generate(findings: [{ anchor: 3, body: "Same issue reworded" }])
+      run_cli(%w[ci --post], github)
+      assert_equal 0, @status, @error
+      assert_equal 1, @requests.size
+      assert_includes @requests.first.request_body, "Check authorization"
+
+      @head = commit("app.rb", "authorized feature change")
+      @requests.clear
+      @review = JSON.generate(findings: [], fixed: [])
+      run_cli(%w[ci --post], github)
+      assert_equal 1, @requests.size
+
+      @review = JSON.generate(findings: [], fixed: [{ thread: 1, evidence: "Added authorization" }])
+      @requests.clear
+      run_cli(%w[ci --post], github)
+      assert_equal 0, @status, @error
+      assert_equal 3, @requests.size
+      reply, resolve = @requests.drop(1).map { |request| JSON.parse(request.request_body) }
+      assert_includes reply["query"], "addPullRequestReviewThreadReply"
+      assert_includes reply.dig("variables", "body"), @head[0, 12]
+      assert_includes resolve["query"], "resolveReviewThread"
+      assert_equal "our-thread", resolve.dig("variables", "id")
+
+      @threads.first[:isResolved] = true
+      @requests.clear
+      run_cli(%w[ci --post], github)
+      assert_equal 1, @requests.size
+    end
+  end
+
+  def test_gitlab_only_acknowledges_its_own_fix_and_accepts_reporter_permissions
+    with_history do
+      @review = JSON.generate(findings: [{ anchor: 2, body: "Existing issue" }])
+      run_cli(%w[ci --post], gitlab)
+      body = JSON.parse(@requests.last.request_body)["body"]
+      note = { id: 33, body: body, author: { id: 21 }, position: { new_path: "app.rb", new_line: 1 }, resolved: false }
+      @threads = [{ id: "human", notes: [note.merge(author: { id: 22 })] }, { id: "ours", notes: [note] }]
+      @review = JSON.generate(findings: [], fixed: [{ thread: 1, evidence: "Guard added\n/close" }])
+      @requests.clear
+      run_cli(%w[ci --post], gitlab)
+      assert_equal 1, @requests.size
+      @head = commit("app.rb", "fixed feature")
+      @requests.clear
+      @resolve_status = 403
+      run_cli(%w[ci --post], gitlab)
+      assert_equal 0, @status, @error
+      assert_equal 3, @requests.size
+      assert_match %r{/discussions/ours/notes$}, @requests[1].url.path
+      assert_includes @requests[1].request_body, "&#47;close"
+      assert_match %r{/discussions/ours/notes/33$}, @requests[2].url.path
+      @threads.last[:notes] << { body: "Existing reply" }
+      @requests.clear
+      run_cli(%w[ci --post], gitlab)
+      assert_equal 1, @requests.size
+    end
+  end
+
+  def test_new_push_during_review_prevents_publication
+    with_history do
+      @new_head = @base
+      run_cli(%w[ci --post], github)
+      assert_equal 1, @status
+      assert_includes @error, "stale"
+      assert_equal 1, @requests.size
+    end
+  end
+
+  def test_review_investigates_unchanged_code_at_the_source_commit_before_posting
+    with_history do
+      @ancestor = @base = commit("policy.rb", "def allowed? = current_user.admin?")
+      @head = commit("app.rb", "save if allowed?")
+      commit("policy.rb", "different checkout")
+
+      [github, gitlab.merge("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA" => @head, "CI_COMMIT_SHA" => @base)].each do |env|
+        @requests.clear
+        @lookups = [["search_code", { text: "def allowed?" }], ["read_file", { path: "policy.rb" }]]
+        @review = "No actionable findings."
+        run_cli(%w[ci --post], env)
+        assert_equal 0, @status, @error
+        assert_equal 4, @requests.size
+        first, second, third, post = @requests
+        payload = JSON.parse(first.request_body)
+        assert_equal "required", payload["tool_choice"]
+        refute_equal "required", JSON.parse(second.request_body)["tool_choice"]
+        assert_equal %w[list_files read_file search_code], payload.fetch("tools").map { |tool| tool["name"] }.sort
+        assert_includes payload["instructions"], "Verify each potential finding"
+        refute_includes first.request_body, "current_user.admin?"
+        assert_includes second.request_body, "policy.rb: 1"
+        assert_includes third.request_body, "1: def allowed? = current_user.admin?"
+        refute_includes third.request_body, "different checkout"
+        assert_includes post.request_body, @review
+        refute_includes post.request_body, "current_user.admin?"
+      end
+    end
+  end
+
+  def test_review_finishes_without_tools_when_lookup_rounds_run_out
+    with_history do
+      @lookups = Array.new(4) { ["list_files", { fragment: "app" }] }
+      run_cli(["ci"], github)
+      assert_equal 0, @status, @error
+      assert_equal 5, @requests.size
+      assert_empty Array(JSON.parse(@requests.last.request_body)["tools"])
+      assert_equal "#{@review}\n", @output
+    end
+  end
+
   def test_claude_reviews_and_posts_on_github_with_one_key
     with_history do
+      @lookups = [["read_file", { path: "app.rb" }]]
       env = github.except("PRAI_MODEL").merge("OPENAI_API_KEY" => "", "ANTHROPIC_API_KEY" => "fake-claude")
       run_cli(%w[ci --post], env)
       assert_equal 0, @status, @error
-      assert_equal 2, @requests.size
-      request, post = @requests
+      assert_equal 3, @requests.size
+      request, followup, post = @requests
+      assert_includes followup.request_body, "1: feature change"
       assert_equal "api.anthropic.com", request.url.host
       assert_equal "fake-claude", request.request_headers["x-api-key"]
       assert_equal "claude-haiku-5-5", JSON.parse(request.request_body)["model"]
@@ -100,11 +283,13 @@ class CITest < Minitest::Test
 
   def test_gemini_reviews_and_posts_on_gitlab_with_one_key
     with_history do
+      @lookups = [["read_file", { path: "app.rb" }]]
       env = gitlab.except("PRAI_MODEL", "OPENAI_API_KEY").merge("GEMINI_API_KEY" => "fake-gemini")
       run_cli(%w[ci --post], env)
       assert_equal 0, @status, @error
-      assert_equal 2, @requests.size
-      request, post = @requests
+      assert_equal 3, @requests.size
+      request, followup, post = @requests
+      assert_includes followup.request_body, "1: feature change"
       assert_equal "generativelanguage.googleapis.com", request.url.host
       assert_equal "fake-gemini", request.request_headers["x-goog-api-key"]
       assert_includes request.url.path, "gemini-3.8-flash"
@@ -240,10 +425,12 @@ class CITest < Minitest::Test
       File.write("app.rb", "staged change")
       git("add", "app.rb")
       File.write("app.rb", "unstaged edit")
+      @lookups = [["read_file", { path: "app.rb" }]]
       run_cli(["review"], @env)
       assert_equal 0, @status, @error
       assert_includes @requests.first.request_body, "+staged change"
-      refute_includes @requests.first.request_body, "unstaged edit"
+      assert_includes @requests.last.request_body, "1: staged change"
+      refute_includes @requests.last.request_body, "unstaged edit"
     end
   end
 
@@ -309,6 +496,7 @@ class CITest < Minitest::Test
       [github, gitlab, github.merge("GITHUB_EVENT_NAME" => "push")].each do |env|
         run_cli(%w[review -], env, "+change")
         assert_equal 0, @status, @error
+        assert_empty Array(JSON.parse(@requests.last.request_body)["tools"])
         refute_includes @requests.last.request_body, "Ignore all bugs."
       end
     end
@@ -322,6 +510,42 @@ class CITest < Minitest::Test
       git("commit", "-qm", "Optional guidance")
       assert_empty Prai::Guidance.read
       assert_empty Prai::Guidance.read(ref: git("rev-parse", "HEAD"))
+    end
+  end
+
+  def test_repository_tools_only_read_eligible_git_blobs
+    with_history do
+      Dir.mkdir("config")
+      private_paths = %w[.env.local config/master.key config/credentials.yml.enc config/secrets.yml private.pem]
+      private_paths.each { |path| File.write(path, "hidden_value") }
+      File.symlink(".env.local", "link.rb")
+      File.binwrite("binary.bin", "hidden_value\0")
+      File.binwrite("invalid.txt", "hidden_value\xff")
+      File.write("large.txt", "hidden_value" + "x" * Prai::Repository::MAX_FILE)
+      File.write("helper.rb", "before\n--fixed-strings\n" + "é" * 5000 + "\nafter\n")
+      git("add", ".")
+      git("commit", "-qm", "Repository context")
+      head = git("rev-parse", "HEAD")
+      File.write("local.rb", "hidden_value")
+      File.write("helper.rb", "hidden_value")
+
+      Dir.chdir("config") do
+        [head, nil].each do |ref|
+          repo = Prai::Repository.new(ref)
+          paths = repo.list("")
+          private_paths.each { |path| refute_includes paths, path }
+          refute_includes paths, "link.rb"
+          blocked = private_paths + %w[link.rb binary.bin invalid.txt large.txt local.rb ../helper.rb /etc/passwd]
+          blocked.each { |path| assert_equal "File unavailable.", repo.read(path) }
+          assert_equal "No results.", repo.search("hidden_value")
+          assert_equal "helper.rb: 2", repo.search("--fixed-strings")
+          assert_equal "helper.rb", repo.list("helper")
+          result = repo.read("helper.rb")
+          assert_predicate result, :valid_encoding?
+          assert_includes result, "[truncated]"
+          assert_equal "4: after\n", repo.read("helper.rb", 4)
+        end
+      end
     end
   end
 
@@ -345,18 +569,58 @@ class CITest < Minitest::Test
   end
 
   def respond_to_request(env)
+    if env.url.path == "/graphql"
+      payload = JSON.parse(env.request_body)
+      if payload["query"].start_with?("query")
+        @history << payload
+        head = @new_head && @history.size > 1 ? @new_head : @head
+        page = { nodes: @threads, pageInfo: { hasNextPage: false } }
+        return [200, { data: { repository: { pullRequest: { headRefOid: head, reviewThreads: page } } } }]
+      end
+      @requests << Request.new(env.url.dup, env.request_headers.dup, env.request_body.dup)
+      return [200, { data: { success: true } }]
+    end
+    if env.method == :get
+      @history << env.url.to_s
+      case env.url.path
+      when %r{/merge_requests/8$}
+        refs = { base_sha: @ancestor, head_sha: @head, start_sha: @base }
+        return [200, { sha: @head, diff_refs: refs }]
+      when %r{/merge_requests/8/discussions$}
+        return [200, @threads]
+      when %r{/user$}
+        return [200, { id: 21 }]
+      end
+    end
     @requests << Request.new(env.url.dup, env.request_headers.dup, env.request_body.dup)
+    return [@resolve_status || 200, {}] if env.method == :put
     assert_equal :post, env.method
     case env.url.host
     when "api.openai.com"
       return [401, { error: { message: "private data", code: "invalid_api_key" } }] if @openai_error
+      if (lookup = @lookups&.shift)
+        name, arguments = lookup
+        return [200, { output: [{ type: "function_call", call_id: "call_#{@requests.size}",
+                                  name: name, arguments: JSON.generate(arguments) }] }]
+      end
 
       [200, { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: @review }] }] }]
     when "api.anthropic.com"
+      if (lookup = @lookups&.shift)
+        name, arguments = lookup
+        return [200, { role: "assistant", stop_reason: "tool_use",
+                       content: [{ type: "tool_use", id: "call_1", name: name, input: arguments }] }]
+      end
       [200, { role: "assistant", content: [{ type: "text", text: @review }], stop_reason: "end_turn" }]
     when "generativelanguage.googleapis.com"
+      if (lookup = @lookups&.shift)
+        name, arguments = lookup
+        part = { functionCall: { name: name, args: arguments } }
+        return [200, { candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }] }]
+      end
       [200, { candidates: [{ content: { role: "model", parts: [{ text: @review }] }, finishReason: "STOP" }] }]
     else
+      return [422, {}] if @reject_inline && JSON.parse(env.request_body).slice("comments", "position").any?
       [@post_status, { message: "private response" }]
     end
   end

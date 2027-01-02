@@ -5,6 +5,7 @@ require_relative "../prai"
 require_relative "ci"
 require_relative "guidance"
 require_relative "provider"
+require_relative "repository"
 
 module Prai
   module CLI
@@ -15,9 +16,10 @@ module Prai
         prai review      Review staged changes
         prai review -    Review a diff from standard input
         prai ci          Review a GitHub pull request or GitLab merge request
-        prai ci --post   Also post one review comment using GITHUB_TOKEN or GITLAB_TOKEN
+        prai ci --post   Post inline comments using GITHUB_TOKEN or GITLAB_TOKEN
 
       Reviews include root AGENTS.md and STYLE.md when present.
+      CI and staged reviews can inspect related tracked code. Piped diffs cannot.
       Set one API key to choose where to send the diff and guidance:
         OPENAI_API_KEY (OpenAI), ANTHROPIC_API_KEY (Claude), GEMINI_API_KEY (Gemini)
       With multiple keys, set PRAI_PROVIDER to openai, claude or gemini.
@@ -52,15 +54,23 @@ module Prai
         return 0
       end
 
-      token = ci.token if args.last == "--post"
+      publisher = ci.publisher if args.last == "--post"
       guidance = project_guidance(ci, env)
-      review = Prai.review(diff, chat: Provider.chat(env), guidance: guidance)
+      repository = Repository.new(ci&.head) unless args == %w[review -]
+      chat = Provider.chat(env)
+      inline = InlineReview.new(diff, publisher.threads) if publisher
+      review = Prai.review(inline ? inline.input : diff, chat: chat, guidance: guidance,
+                           repository: repository, inline: !!inline)
       raise Error, "The model returned an empty review." unless review.is_a?(String) && !review.strip.empty?
 
+      if inline
+        inline.parse(review)
+        review = inline.markdown
+      end
       output.puts(env["GITHUB_ACTIONS"] == "true" ? github_log(review) : review)
-      ci.post(review, token: token) if token
+      publisher.post(inline) if publisher
       0
-    rescue Error, RubyLLM::Error, RubyLLM::ConfigurationError, RubyLLM::ModelNotFoundError,
+    rescue Error, RubyLLM::Error, RubyLLM::ToolRoundLimitError, RubyLLM::ConfigurationError, RubyLLM::ModelNotFoundError,
            RubyLLM::ModelRegistryError, SystemCallError => e
       error.puts "prai: #{e.message}"
       1
@@ -82,7 +92,8 @@ module Prai
     end
 
     def self.git_diff(range)
-      diff, message, status = Open3.capture3("git", "diff", "--no-ext-diff", "--no-textconv", "--no-color", range, "--")
+      diff, message, status = Open3.capture3("git", "-c", "core.quotePath=false", "diff", "--src-prefix=a/",
+                                            "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--no-color", range, "--")
       return diff if status.success?
 
       raise Error, message.strip if range == "--cached"

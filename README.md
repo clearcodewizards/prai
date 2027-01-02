@@ -1,11 +1,19 @@
 # PRai
 
 PRai reviews pull and merge requests with Claude, Gemini, or OpenAI. It posts
-one comment with bugs, affected lines, and suggested fixes.
+inline comments with suggested fixes and puts findings it can't place in a summary.
+On later pushes, PRai rechecks its threads, acknowledges verified fixes and
+resolves them when permitted. It leaves resolved threads and conversations with
+replies alone.
 
 Set one CI secret — `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OPENAI_API_KEY`.
-PRai sends the diff and any root `AGENTS.md` and `STYLE.md` files to that
-provider. CI reads these guidelines from the base branch.
+PRai sends the diff, its previous inline findings and any root `AGENTS.md` and
+`STYLE.md` files to that provider. CI reads guidelines from the base branch.
+
+For CI and staged reviews, PRai also lets the model search tracked code and
+read related files from the reviewed commit or Git index. This can send
+unchanged code to your provider. Lookups skip symlinks, binary files and
+common credential paths. Piped diffs (`prai review -`) disable these lookups.
 
 ## GitHub Actions
 

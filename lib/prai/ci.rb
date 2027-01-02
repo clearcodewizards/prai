@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require "faraday"
+require_relative "publisher"
 require "json"
 require "open3"
 
@@ -9,7 +9,7 @@ module Prai
     COMMIT = /\A(?:[\da-f]{40}|[\da-f]{64})\z/i
     NUMBER = /\A[1-9]\d*\z/
 
-    attr_reader :range, :guidance_ref
+    attr_reader :range, :guidance_ref, :head
 
     def initialize(env)
       @env = env
@@ -28,25 +28,12 @@ module Prai
       required(@token_name)
     end
 
-    def post(review, token:)
-      body = "### PRai review · `#{@head[0, 12]}`\n\n#{review}"
+    def publisher
       if @github
-        headers = { "Authorization" => "Bearer #{token}", "Accept" => "application/vnd.github+json" }
-        payload = { body: body, event: "COMMENT", commit_id: @head }
+        GitHub.new(@url, @head, token, @api, @repo, @number)
       else
-        headers = { "PRIVATE-TOKEN" => token }
-        # A GitLab note can execute slash commands with the token owner's permissions.
-        payload = { body: body.gsub(/(^|\r)([[:blank:]]*)\//, '\1\2&#47;') }
+        GitLab.new(@url, @head, token, @api, @base)
       end
-
-      client = Faraday.new(request: { open_timeout: 10, timeout: 30 })
-      headers.merge!("Content-Type" => "application/json", "User-Agent" => "prai/#{VERSION}")
-      response = client.post(@url, JSON.generate(payload), headers)
-      return if response.success?
-
-      raise Error, "Comment failed (HTTP #{response.status}). Check #{@token_name} and project permissions."
-    rescue Faraday::Error
-      raise Error, "Could not confirm posting. Check the request for a comment before retrying."
     end
 
     private
@@ -71,6 +58,7 @@ module Prai
       repo = required("GITHUB_REPOSITORY", %r{\A[\w-]+/[\w.-]*[\w-]\z})
       api = @env.fetch("GITHUB_API_URL", "https://api.github.com")
       @token_name = "GITHUB_TOKEN"
+      @api, @repo, @number = api, repo, number
       @url = "#{api}/repos/#{repo}/pulls/#{number}/reviews"
     rescue JSON::ParserError, TypeError
       raise Error, "Invalid GitHub pull request event payload."
@@ -87,7 +75,8 @@ module Prai
       @guidance_ref = gitlab_target || base
       api = @env.fetch("CI_API_V4_URL", "https://gitlab.com/api/v4")
       @token_name = "GITLAB_TOKEN"
-      @url = "#{api}/projects/#{project}/merge_requests/#{number}/notes"
+      @api, @base = api, base
+      @url = "#{api}/projects/#{project}/merge_requests/#{number}"
     end
 
     def gitlab_target
